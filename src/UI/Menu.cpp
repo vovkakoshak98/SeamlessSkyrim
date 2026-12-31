@@ -857,7 +857,7 @@ namespace
 				tbChanged = true;
 			}
 
-			ImGui::TextUnformatted(T::Format("mouse_ed.angles", w.frameYaw, w.framePitch).c_str());
+			ImGui::TextUnformatted(T::Format("mouse_ed.angles", std::format("{:.1f}", w.frameYaw), std::format("{:.1f}", w.framePitch)).c_str());
 			ImGui::SameLine();
 			if (ImGui::Button(T::Label("mouse_ed.reset_angles"))) {
 				PushWindowUndo(key, sourceId, w);
@@ -1167,7 +1167,7 @@ namespace
 						w.framePitch = std::clamp(mouseDrag.startWindow.framePitch - dy * 0.25f, -60.0f, 60.0f);
 						Portal::Doors::SetSideWindow(mouseDrag.source, mouseDrag.key, w);
 						MarkUnsaved(mouseDrag.key);
-						dragReadout = T::Format("mouse_ed.angles", w.frameYaw, w.framePitch);
+						dragReadout = T::Format("mouse_ed.angles", std::format("{:.1f}", w.frameYaw), std::format("{:.1f}", w.framePitch));
 					}
 				} else {
 					mouseDrag = {};
@@ -2151,7 +2151,7 @@ namespace
 		ImGui::TextUnformatted(T::Format("debug.telemetry_cells", Portal::Manager::RemoteCells().size(), Portal::Manager::MergedCells().size()).c_str());
 		const auto m = Portal::Travel::LastMetrics();
 		if (m.valid) {
-			ImGui::TextUnformatted(T::Format("debug.telemetry_last_crossing", m.arrivedMs, m.worstFrameMs).c_str());
+			ImGui::TextUnformatted(T::Format("debug.telemetry_last_crossing", std::format("{:.1f}", m.arrivedMs), std::format("{:.1f}", m.worstFrameMs)).c_str());
 		} else {
 			ImGui::TextUnformatted(T::Text("debug.telemetry_none"));
 		}

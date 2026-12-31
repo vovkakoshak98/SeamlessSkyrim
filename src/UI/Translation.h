@@ -23,6 +23,10 @@ namespace UI::Translation
 	template <class... Args>
 	std::string Format(std::string_view a_key, const Args&... a_args)
 	{
-		return std::vformat(Text(a_key), std::make_format_args(a_args...));
+		try {
+			return std::vformat(Text(a_key), std::make_format_args(a_args...));
+		} catch (const std::format_error&) {
+			return std::string(Text(a_key));
+		}
 	}
 }

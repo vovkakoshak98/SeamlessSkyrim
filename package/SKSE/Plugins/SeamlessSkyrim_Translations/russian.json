@@ -179,7 +179,7 @@
   "mouse_ed.shape_oval": "Овал",
   "mouse_ed.shape_freeform": "7 точек",
   "mouse_ed.depth": "Глубина",
-  "mouse_ed.angles": "Поворот: {:.1f} град | Наклон: {:.1f} град",
+  "mouse_ed.angles": "Поворот: {} град | Наклон: {} град",
   "mouse_ed.reset_angles": "Сбросить углы",
   "mouse_ed.slice_rocks": "Срез камней",
   "mouse_ed.undo": "Отменить (Ctrl+Z)",
@@ -216,6 +216,6 @@
   "debug.telemetry_section": "Замеры производительности (только в меню)",
   "debug.telemetry_grid": "Сетка настоящего мира: {}x{} ({} ячеек)",
   "debug.telemetry_cells": "Подгружено ячеек за дверью: {} | Сейчас объединено: {}",
-  "debug.telemetry_last_crossing": "Последний переход: прибытие {:.1f} мс | худший кадр {:.1f} мс",
+  "debug.telemetry_last_crossing": "Последний переход: прибытие {} мс | худший кадр {} мс",
   "debug.telemetry_none": "Последний переход: ещё не было ни одного перехода."
 }
