@@ -165,6 +165,8 @@ namespace Portal::Doors
 	void                                  AddProtectedObject(RE::FormID a_door, RE::FormID a_ref);
 	void                                  RemoveProtectedObject(RE::FormID a_door, RE::FormID a_ref);
 	void                                  ClearProtectedObjects(RE::FormID a_door);
+	// Monotonic generation bumped whenever any portal's hidden/protected object list changes.
+	[[nodiscard]] std::uint64_t           ObjectListsGeneration();
 
 	// Open cave (AutoLoadDoor) global auto-fit settings.
 	[[nodiscard]] bool  IsAutoCave(RE::TESObjectREFR* a_door);

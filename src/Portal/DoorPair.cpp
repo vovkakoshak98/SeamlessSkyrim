@@ -1321,6 +1321,7 @@ namespace Portal::Doors
 		std::mutex                                  correctionsLock;
 		std::unordered_map<RE::FormID, DoorData>    doorData;         // under correctionsLock
 		std::unordered_map<RE::FormID, WindowTune>  sideWindowTunes;  // under correctionsLock (per-side override on source door)
+		std::atomic<std::uint64_t>                  objectListsGen{ 1 };
 		bool                                        correctionsLoaded = false;
 
 		// The doors the mod ships with. Never written: an update replaces it, which would take the
@@ -1553,6 +1554,7 @@ namespace Portal::Doors
 			});
 			const auto shipped = doorData.size();
 			Apply(tunings);
+			objectListsGen.fetch_add(1, std::memory_order_relaxed);
 			logger::info("portal: settings loaded for {} door(s) as shipped, {} tuned by the player", shipped, doorData.size() - shipped);
 		}
 
@@ -1794,6 +1796,7 @@ namespace Portal::Doors
 		if (a_otherSide != 0) {
 			sideWindowTunes.erase(a_otherSide);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 		logger::info("portal: door {:08X} reset to built-in defaults (unsaved)", a_door);
 	}
 
@@ -1890,6 +1893,7 @@ namespace Portal::Doors
 			data.hidden.push_back(a_ref);
 			logger::info("portal: door {:08X} marked object {:08X} hidden", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void RemoveHiddenObject(RE::FormID a_door, RE::FormID a_ref)
@@ -1900,6 +1904,7 @@ namespace Portal::Doors
 			std::erase(it->second.hidden, a_ref);
 			logger::info("portal: door {:08X} restored object {:08X}", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void ClearHiddenObjects(RE::FormID a_door)
@@ -1909,6 +1914,7 @@ namespace Portal::Doors
 		if (const auto it = doorData.find(a_door); it != doorData.end()) {
 			it->second.hidden.clear();
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 		logger::info("portal: door {:08X} cleared all hidden objects", a_door);
 	}
 
@@ -1927,6 +1933,7 @@ namespace Portal::Doors
 			data.protectedObjs.push_back(a_ref);
 			logger::info("portal: door {:08X} marked object {:08X} protected (occludes portal)", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void RemoveProtectedObject(RE::FormID a_door, RE::FormID a_ref)
@@ -1937,6 +1944,7 @@ namespace Portal::Doors
 			std::erase(it->second.protectedObjs, a_ref);
 			logger::info("portal: door {:08X} unprotected object {:08X}", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void ClearProtectedObjects(RE::FormID a_door)
@@ -1946,7 +1954,13 @@ namespace Portal::Doors
 		if (const auto it = doorData.find(a_door); it != doorData.end()) {
 			it->second.protectedObjs.clear();
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 		logger::info("portal: door {:08X} cleared all protected objects", a_door);
+	}
+
+	std::uint64_t ObjectListsGeneration()
+	{
+		return objectListsGen.load(std::memory_order_relaxed);
 	}
 
 	bool IsAutoCave(RE::TESObjectREFR* a_door) { return IsAutoCaveImpl(a_door); }
@@ -2333,6 +2347,10 @@ namespace Portal::Doors
 
 	bool IsClimbed(RE::TESObjectREFR* a_door)
 	{
+		// Auto-cave (AutoLoadDoor) trigger meshes are wide/flat boxes, never trapdoors or ladders.
+		if (IsAutoCaveImpl(a_door)) {
+			return false;
+		}
 		const auto door = StatureOf(a_door);
 		// Lying in a floor or ceiling. The bounds also hold the box behind the panel, but in Skyrim.esm
 		// that leaves every trapdoor (WinterholdTrapdoor01: 96 x 96 x 33, NorShaftTrapDoor01: 510 x 510
@@ -2340,9 +2358,6 @@ namespace Portal::Doors
 		// it is deep.
 		if (door.high < 0.5f * door.narrow) {
 			return true;
-		}
-		if (IsAutoCaveImpl(a_door)) {
-			return false;
 		}
 		// A ladder. Its hatch may stand too steep to be told (Septimus Signus's outpost: 58 degrees) or
 		// be no hatch at all (the well of Fort Greenwall). Over the 1,695 paired doors of a load order

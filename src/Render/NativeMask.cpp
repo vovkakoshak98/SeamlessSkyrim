@@ -467,7 +467,8 @@ namespace
 
 	// HLSL for a pass-through geometry shader over these outputs, or nothing if they can't be
 	// passed through (already clipping, or nothing to clip with).
-	std::optional<std::string> GeometryShaderSource(std::vector<Element> a_elements)
+	// a_maxInstances: 1 omits [instance(...)] and SV_GSInstanceID entirely (single-piece fast path).
+	std::optional<std::string> GeometryShaderSource(std::vector<Element> a_elements, int a_maxInstances)
 	{
 		std::ranges::sort(a_elements, [](const Element& a, const Element& b) {
 			return a.reg != b.reg ? a.reg < b.reg : std::countr_zero(static_cast<unsigned>(a.mask)) < std::countr_zero(static_cast<unsigned>(b.mask));
@@ -504,11 +505,33 @@ namespace
 			return std::nullopt;
 		}
 		// Each piece is the triangle once more with that piece's clip distances (pieces are disjoint,
-		// so nothing is drawn twice); no pieces is the shape left out. One instance of the shader per
-		// piece: a single invocation may put out only 1024 scalars, which a vertex shader with many
-		// outputs filled with fewer than kMaxPieces triangles, and its shapes went uncut.
-		// A triangle wholly outside a piece isn't put out: the rasterizer would drop it too, but putting
-		// it out is what a geometry shader is slow at.
+		// so nothing is drawn twice); no pieces is the shape left out.
+		// Tier 0 (a_maxInstances == 1) skips GS instancing altogether for single-piece and skipped draws.
+		if (a_maxInstances <= 1) {
+			return std::format(
+				"cbuffer SeamlessClip : register(b0) {{ float4 SeamlessPlanes[{3}]; uint4 SeamlessPieces; }};\n"
+				"struct V {{\n{0}}};\n"
+				"struct G {{\n{0}\tfloat4 seamlessClip0 : SV_ClipDistance0;\n\tfloat4 seamlessClip1 : SV_ClipDistance1;\n}};\n"
+				"[maxvertexcount(3)]\n"
+				"void main(triangle V input[3], inout TriangleStream<G> stream) {{\n"
+				"\tif (SeamlessPieces.x == 0) return;\n"
+				"\tfloat4 clip0[3];\n"
+				"\tfloat4 clip1[3];\n"
+				"\t[unroll] for (uint j = 0; j < 3; ++j) {{\n"
+				"\t\tfloat4 p = input[j].f{2};\n"
+				"\t\tclip0[j] = float4(dot(SeamlessPlanes[0], p), dot(SeamlessPlanes[1], p), dot(SeamlessPlanes[2], p), dot(SeamlessPlanes[3], p));\n"
+				"\t\tclip1[j] = float4(dot(SeamlessPlanes[4], p), dot(SeamlessPlanes[5], p), dot(SeamlessPlanes[6], p), dot(SeamlessPlanes[7], p));\n"
+				"\t}}\n"
+				"\tif (any(max(max(clip0[0], clip0[1]), clip0[2]) < 0) || any(max(max(clip1[0], clip1[1]), clip1[2]) < 0)) return;\n"
+				"\t[unroll] for (uint i = 0; i < 3; ++i) {{\n"
+				"\t\tG o;\n{1}"
+				"\t\to.seamlessClip0 = clip0[i];\n"
+				"\t\to.seamlessClip1 = clip1[i];\n"
+				"\t\tstream.Append(o);\n"
+				"\t}}\n"
+				"}}\n",
+				members, copies, position, kMaxPieces * kPlanesPerPiece);
+		}
 		return std::format(
 			"cbuffer SeamlessClip : register(b0) {{ float4 SeamlessPlanes[{3}]; uint4 SeamlessPieces; }};\n"
 			"struct V {{\n{0}}};\n"
@@ -533,7 +556,7 @@ namespace
 			"\t\tstream.Append(o);\n"
 			"\t}}\n"
 			"}}\n",
-			members, copies, position, kMaxPieces * kPlanesPerPiece, kMaxPieces, kPlanesPerPiece);
+			members, copies, position, kMaxPieces * kPlanesPerPiece, a_maxInstances, kPlanesPerPiece);
 	}
 
 	ID3D11DeviceContext* Context()
@@ -552,19 +575,26 @@ namespace
 		return device;
 	}
 
+	constexpr int kTierInstances[3]{ 1, 5, 8 };
+
+	int TierForPieces(int a_pieces)
+	{
+		return a_pieces <= 1 ? 0 : (a_pieces <= 5 ? 1 : 2);
+	}
+
 	struct ShaderCache
 	{
-		std::unordered_map<const void*, ID3D11GeometryShader*> byVertexShader;  // nullptr: no cut possible; the drawing thread's
-		std::mutex                                             lock;            // of the next: BuildAhead's threads add to it
-		std::unordered_map<std::string, ID3D11GeometryShader*> bySignature;
+		std::unordered_map<const void*, ID3D11GeometryShader*> byVertexShader[3];  // nullptr: no cut possible; the drawing thread's
+		std::mutex                                             lock;               // of the next: BuildAhead's threads add to it
+		std::unordered_map<std::string, ID3D11GeometryShader*> bySignature[3];
 		std::atomic<std::uint32_t>                             compiled = 0;
 		std::atomic<std::uint32_t>                             failed = 0;
 		std::atomic<double>                                    compileMs = 0.0;
 	} shaders;
 
-	ID3D11GeometryShader* Build(const std::vector<Element>& a_outputs)
+	ID3D11GeometryShader* Build(const std::vector<Element>& a_outputs, int a_tier)
 	{
-		const auto source = GeometryShaderSource(a_outputs);
+		const auto source = GeometryShaderSource(a_outputs, kTierInstances[a_tier]);
 		if (!source) {
 			return nullptr;
 		}
@@ -575,7 +605,7 @@ namespace
 		shaders.compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 		if (FAILED(result) || !code) {
 			if (shaders.failed++ < 10) {
-				logger::warn("native mask: geometry shader didn't compile: {}\n{}", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?", *source);
+				logger::warn("native mask: geometry shader (tier {}) didn't compile: {}\n{}", a_tier, errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?", *source);
 			}
 			if (errors) {
 				errors->Release();
@@ -616,7 +646,7 @@ namespace
 		return shader;
 	}
 
-	ID3D11GeometryShader* ForOutputsOf(const RE::BSGraphics::VertexShader* a_vertexShader)
+	ID3D11GeometryShader* ForOutputsOf(const RE::BSGraphics::VertexShader* a_vertexShader, int a_tier)
 	{
 		const auto* bytecode = a_vertexShader->rawBytecode;
 		const auto  size = a_vertexShader->byteCodeSize;
@@ -631,35 +661,35 @@ namespace
 		const auto key = Key(*outputs);
 		{
 			std::scoped_lock lock(shaders.lock);
-			if (const auto it = shaders.bySignature.find(key); it != shaders.bySignature.end()) {
+			if (const auto it = shaders.bySignature[a_tier].find(key); it != shaders.bySignature[a_tier].end()) {
 				return it->second;
 			}
 		}
-		auto*            shader = Build(*outputs);
+		auto*            shader = Build(*outputs, a_tier);
 		std::scoped_lock lock(shaders.lock);
-		const auto [it, added] = shaders.bySignature.try_emplace(key, shader);
+		const auto [it, added] = shaders.bySignature[a_tier].try_emplace(key, shader);
 		if (!added && shader) {
 			shader->Release();  // another thread made the same one meanwhile
 		}
 		return it->second;
 	}
 
-	ID3D11GeometryShader* GeometryShaderFor(const RE::BSGraphics::VertexShader* a_vertexShader)
+	ID3D11GeometryShader* GeometryShaderFor(const RE::BSGraphics::VertexShader* a_vertexShader, int a_tier)
 	{
 		if (!a_vertexShader) {
 			return nullptr;
 		}
-		if (const auto it = shaders.byVertexShader.find(a_vertexShader); it != shaders.byVertexShader.end()) {
+		if (const auto it = shaders.byVertexShader[a_tier].find(a_vertexShader); it != shaders.byVertexShader[a_tier].end()) {
 			return it->second;
 		}
-		auto* shader = ForOutputsOf(a_vertexShader);
-		shaders.byVertexShader.emplace(a_vertexShader, shader);
+		auto* shader = ForOutputsOf(a_vertexShader, a_tier);
+		shaders.byVertexShader[a_tier].emplace(a_vertexShader, shader);
 		return shader;
 	}
 
 	// One takes ~15 ms to compile. Made at the first draw that needed it, each was a stutter at a door:
-	// 19 of them round Riften's gate, four in the frame after walking out of it. So all that a kind of
-	// shader can need are made as soon as the game draws with it, the main menu for most.
+	// precompile Tier 0 (1x) and Tier 1 (5x) ahead on a background thread; Tier 2 (8x) compiles lazily
+	// only when a custom 6-8 piece polygon cut actually occurs.
 	void BuildAhead(const RE::BSShader* a_shader)
 	{
 		std::vector<const RE::BSGraphics::VertexShader*> vertexShaders;
@@ -672,9 +702,10 @@ namespace
 			const auto                                started = std::chrono::steady_clock::now();
 			std::unordered_set<ID3D11GeometryShader*> made;
 			for (const auto* vertexShader : vertexShaders) {
-				made.insert(ForOutputsOf(vertexShader));
+				made.insert(ForOutputsOf(vertexShader, 0));
+				made.insert(ForOutputsOf(vertexShader, 1));
 			}
-			logger::info("native mask: '{}': {} geometry shader(s) for {} vertex shader(s) made ahead in {:.0f} ms", name, made.size(), vertexShaders.size(),
+			logger::info("native mask: '{}': {} geometry shader(s) (1x/5x) for {} vertex shader(s) made ahead in {:.0f} ms", name, made.size(), vertexShaders.size(),
 				std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 		}).detach();
 	}
@@ -973,8 +1004,9 @@ namespace
 		if (!job.active || (job.skip && job.inGroups)) {
 			return;
 		}
-		auto* const clipper = Triangles(a_pass->geometry) ? GeometryShaderFor(state.currentVertexShader) : nullptr;
 		const int   pieces = job.skip ? 0 : job.pieces;
+		const int   tier = TierForPieces(pieces);
+		auto* const clipper = Triangles(a_pass->geometry) ? GeometryShaderFor(state.currentVertexShader, tier) : nullptr;
 		if (!clipper || !EnsurePlaneBuffer()) {
 			if (job.skip) {
 				// Drawn whole, the shape showed where it is masked away (in the doorway, or the room's
@@ -1327,7 +1359,7 @@ namespace Render::Native
 			{ "portalPasses", stats.portalPasses },
 			{ "geometryShaders", shaders.compiled.load() },
 			{ "geometryShaderFailures", shaders.failed.load() },
-			{ "vertexShadersSeen", shaders.byVertexShader.size() },
+			{ "vertexShadersSeen", shaders.byVertexShader[0].size() },
 			{ "compileMs", shaders.compileMs.load() },
 			{ "mergedSun", Render::Native::DescribeMergedSun() },
 		};

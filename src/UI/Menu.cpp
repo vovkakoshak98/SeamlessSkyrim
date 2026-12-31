@@ -720,10 +720,12 @@ namespace
 		// Compact floating toolbar (top-left, draggable, translucent dark panel).
 		ImVec2 tbPos{ 24.0f, 24.0f };
 		ImVec2 tbSize{ 320.0f, 180.0f };
+		bool   tbHovered = false;
 		ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver, ImVec2(0.0f, 0.0f));
 		ImGui::SetNextWindowBgAlpha(0.86f);
 		constexpr ImGuiWindowFlags kToolbarFlags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
 		if (ImGui::Begin(T::Label("mouse_ed.title"), nullptr, kToolbarFlags)) {
+			tbHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
 			if (!validPortal) {
 				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.30f, 1.0f));
 				Wrapped("mouse_ed.no_portal");
@@ -946,8 +948,7 @@ namespace
 		ImGui::GetMousePos(&mousePos);
 		const bool insideTb = mousePos.x >= tbPos.x - 4.0f && mousePos.x <= tbPos.x + tbSize.x + 4.0f &&
 		                      mousePos.y >= tbPos.y - 4.0f && mousePos.y <= tbPos.y + tbSize.y + 4.0f;
-		const bool overToolbar = insideTb || ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive() ||
-		                         ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow);
+		const bool overToolbar = insideTb || tbHovered || ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive();
 
 		// Middle Mouse Button camera look/orbit inspect (works in all tool modes without exiting F8).
 		if (!overToolbar && mouseDrag.kind == DragKind::kNone && ImGui::IsMouseClicked(ImGuiMouseButton_Middle, false)) {
