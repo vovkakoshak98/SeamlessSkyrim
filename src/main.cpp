@@ -102,7 +102,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		serialization->SetLoadCallback(Portal::Manager::LoadRoom);
 		serialization->SetRevertCallback([](SKSE::SerializationInterface*) { Portal::Manager::ForgetRoom(); });
 	}
-	logger::info("{} {} loaded", SKSE::GetPluginName(), SKSE::GetPluginVersion().string());
+	logger::info("{} {} (VALTQ SE/AE v0.22.0) loaded", SKSE::GetPluginName(), SKSE::GetPluginVersion().string());
 
 	// Before anything else touches windows: the game window doesn't exist yet at this point.
 	AgentMode::InstallFocusGuards();

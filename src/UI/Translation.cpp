@@ -82,7 +82,9 @@ namespace UI::Translation
 				continue;
 			}
 			loaded.push_back({ key, value.get<std::string>(), {} });
-			SEAMLESS_ASSERT(Placeholders(loaded.back().text));
+			if (!Placeholders(loaded.back().text)) {
+				logger::error("translation: invalid placeholder braces in english.json key \"{}\": {}", key, loaded.back().text);
+			}
 		}
 
 		std::string lang = ToLower(a_language.empty() ? "english" : a_language);

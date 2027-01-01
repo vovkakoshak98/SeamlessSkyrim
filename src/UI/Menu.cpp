@@ -150,7 +150,10 @@ namespace
 			kProtectAdd,
 			kProtectRemove,
 			kProtectBatch,
-			kHideAdd
+			kHideAdd,
+			kHideRemove,
+			kAutoProtectSuppress,
+			kAutoHideSuppress
 		} kind = Kind::kWindow;
 		RE::FormID                  key = 0;
 		RE::FormID                  source = 0;
@@ -189,6 +192,7 @@ namespace
 	std::chrono::steady_clock::time_point lastMenuDoorDrawTime{};
 	std::string                           editorToast;
 	std::chrono::steady_clock::time_point editorToastUntil{};
+	bool                                  highlightAutoObjectsInF8 = false;
 
 	bool IsPointOnConvexHull(const Render::Doorway::Door& a_shape, int a_ctrlIdx)
 	{
@@ -274,6 +278,19 @@ namespace
 			Portal::Manager::RestoreHiddenObjectNow(e.rockRef);
 			MarkUnsaved(e.key);
 			break;
+		case UndoEntry::Kind::kHideRemove:
+			Portal::Doors::AddHiddenObject(e.key, e.rockRef);
+			Portal::Manager::RestoreHiddenObjectNow(e.rockRef);
+			Portal::Manager::SyncProtectedObjects(e.key);
+			Portal::Manager::SyncHiddenObjects(e.key);
+			MarkUnsaved(e.key);
+			break;
+		case UndoEntry::Kind::kAutoProtectSuppress:
+			Portal::Manager::SetAutoProtectSuppressed(e.key, e.rockRef, false);
+			break;
+		case UndoEntry::Kind::kAutoHideSuppress:
+			Portal::Manager::SetAutoHideSuppressed(e.key, e.rockRef, false);
+			break;
 		}
 		SetToast(T::Text("mouse_ed.toast_undone"));
 	}
@@ -352,6 +369,7 @@ namespace
 		sliceSliderTracking = false;
 		activeTool = MouseTool::kEdit;
 		hoveredPointIdx = -1;
+		highlightAutoObjectsInF8 = false;
 		mouseEditorWin->IsOpen = true;
 	}
 
@@ -364,6 +382,7 @@ namespace
 		depthSliderTracking = false;
 		sliceSliderTracking = false;
 		hoveredPointIdx = -1;
+		highlightAutoObjectsInF8 = false;
 		if (autoLockedByMouseEditor) {
 			lockedPortalSource.reset();
 			autoLockedByMouseEditor = false;
@@ -692,10 +711,148 @@ namespace
 		}
 	}
 
+	void RenderAutoObjectLists(RE::FormID a_key, RE::FormID a_source, bool a_withUndo,
+		const std::vector<RE::FormID>& a_autoProtected, const std::vector<RE::FormID>& a_autoHidden,
+		const std::vector<RE::FormID>& a_suppressedProtect, const std::vector<RE::FormID>& a_suppressedHide)
+	{
+		if (a_autoProtected.empty() && a_autoHidden.empty() && a_suppressedProtect.empty() && a_suppressedHide.empty()) {
+			Help("mouse_ed.auto_none");
+			return;
+		}
+		if (!a_autoProtected.empty()) {
+			ImGui::TextUnformatted(T::Text("mouse_ed.auto_rocks_title"));
+			for (const auto refId : a_autoProtected) {
+				const auto name = DescribeObjectById(refId);
+				ImGui::TextUnformatted(name.c_str());
+				ImGui::SameLine();
+				const auto offBtn = std::format("{}##autoprotoff_{:08X}", T::Text("door.protect_remove"), refId);
+				if (ImGui::Button(offBtn.c_str())) {
+					Portal::Manager::SetAutoProtectSuppressed(a_key, refId, true);
+					if (a_withUndo) {
+						UndoEntry e;
+						e.kind = UndoEntry::Kind::kAutoProtectSuppress;
+						e.key = a_key;
+						e.source = a_source;
+						e.rockRef = refId;
+						PushUndo(e);
+						SetToast(T::Format("mouse_ed.toast_auto_rock_off", name));
+					}
+				}
+				ImGui::SameLine();
+				const auto pinBtn = std::format("{}##autoprotpin_{:08X}", T::Text("mouse_ed.btn_pin"), refId);
+				if (ImGui::Button(pinBtn.c_str())) {
+					Portal::Manager::SetAutoProtectSuppressed(a_key, refId, false);
+					Portal::Doors::AddProtectedObject(a_key, refId);
+					Portal::Manager::RestoreHiddenObjectNow(refId);
+					Portal::Manager::SyncProtectedObjects(a_key);
+					MarkUnsaved(a_key);
+					if (a_withUndo) {
+						UndoEntry e;
+						e.kind = UndoEntry::Kind::kProtectAdd;
+						e.key = a_key;
+						e.source = a_source;
+						e.rockRef = refId;
+						PushUndo(e);
+						SetToast(T::Format("mouse_ed.toast_pinned", name));
+					}
+				}
+				ImGui::SameLine();
+				const auto hideBtn = std::format("{}##autoprotHide_{:08X}", T::Text("mouse_ed.btn_hide"), refId);
+				if (ImGui::Button(hideBtn.c_str())) {
+					Portal::Manager::SetAutoHideSuppressed(a_key, refId, false);
+					Portal::Doors::AddHiddenObject(a_key, refId);
+					Portal::Manager::RestoreHiddenObjectNow(refId);
+					Portal::Manager::SyncProtectedObjects(a_key);
+					Portal::Manager::SyncHiddenObjects(a_key);
+					MarkUnsaved(a_key);
+					if (a_withUndo) {
+						UndoEntry e;
+						e.kind = UndoEntry::Kind::kHideAdd;
+						e.key = a_key;
+						e.source = a_source;
+						e.rockRef = refId;
+						PushUndo(e);
+						SetToast(T::Format("mouse_ed.toast_hidden", name));
+					}
+				}
+			}
+		}
+		if (!a_autoHidden.empty()) {
+			ImGui::NewLine();
+			ImGui::TextUnformatted(T::Text("mouse_ed.auto_plugs_title"));
+			for (const auto refId : a_autoHidden) {
+				const auto name = DescribeObjectById(refId);
+				ImGui::TextUnformatted(name.c_str());
+				ImGui::SameLine();
+				const auto showBtn = std::format("{}##autohideshow_{:08X}", T::Text("mouse_ed.btn_show"), refId);
+				if (ImGui::Button(showBtn.c_str())) {
+					Portal::Manager::SetAutoHideSuppressed(a_key, refId, true);
+					if (a_withUndo) {
+						UndoEntry e;
+						e.kind = UndoEntry::Kind::kAutoHideSuppress;
+						e.key = a_key;
+						e.source = a_source;
+						e.rockRef = refId;
+						PushUndo(e);
+						SetToast(T::Format("mouse_ed.toast_auto_plug_shown", name));
+					}
+				}
+				ImGui::SameLine();
+				const auto pinBtn = std::format("{}##autohidepin_{:08X}", T::Text("mouse_ed.btn_pin"), refId);
+				if (ImGui::Button(pinBtn.c_str())) {
+					Portal::Manager::SetAutoHideSuppressed(a_key, refId, false);
+					Portal::Doors::AddHiddenObject(a_key, refId);
+					Portal::Manager::RestoreHiddenObjectNow(refId);
+					Portal::Manager::SyncProtectedObjects(a_key);
+					Portal::Manager::SyncHiddenObjects(a_key);
+					MarkUnsaved(a_key);
+					if (a_withUndo) {
+						UndoEntry e;
+						e.kind = UndoEntry::Kind::kHideAdd;
+						e.key = a_key;
+						e.source = a_source;
+						e.rockRef = refId;
+						PushUndo(e);
+						SetToast(T::Format("mouse_ed.toast_pinned", name));
+					}
+				}
+			}
+		}
+		if (!a_suppressedProtect.empty() || !a_suppressedHide.empty()) {
+			ImGui::NewLine();
+			ImGui::TextUnformatted(T::Text("mouse_ed.auto_overrides_title"));
+			for (const auto refId : a_suppressedProtect) {
+				const auto name = DescribeObjectById(refId);
+				ImGui::TextUnformatted(name.c_str());
+				ImGui::SameLine();
+				const auto btn = std::format("{}##resupprot_{:08X}", T::Text("mouse_ed.btn_reenable_auto"), refId);
+				if (ImGui::Button(btn.c_str())) {
+					Portal::Manager::SetAutoProtectSuppressed(a_key, refId, false);
+					if (a_withUndo) {
+						SetToast(T::Format("mouse_ed.toast_auto_reenabled", name));
+					}
+				}
+			}
+			for (const auto refId : a_suppressedHide) {
+				const auto name = DescribeObjectById(refId);
+				ImGui::TextUnformatted(name.c_str());
+				ImGui::SameLine();
+				const auto btn = std::format("{}##resuphide_{:08X}", T::Text("mouse_ed.btn_reenable_auto"), refId);
+				if (ImGui::Button(btn.c_str())) {
+					Portal::Manager::SetAutoHideSuppressed(a_key, refId, false);
+					if (a_withUndo) {
+						SetToast(T::Format("mouse_ed.toast_auto_reenabled", name));
+					}
+				}
+			}
+		}
+	}
+
 	void __stdcall RenderMouseEditor()
 	{
 		PollMouseEditorHotkey();
 		if (!mouseEditorWin || !mouseEditorWin->IsOpen) {
+			highlightAutoObjectsInF8 = false;
 			return;
 		}
 
@@ -768,6 +925,16 @@ namespace
 			}
 
 			ImGui::TextUnformatted(Describe(linked).c_str());
+			const bool isCave = Portal::Doors::IsAutoCave(source) || Portal::Doors::IsAutoCave(linked);
+			int        autoVerts = 0;
+			const bool isAutoShape = Portal::Doors::IsUsingAutoCaveShape(sourceId, key, &autoVerts);
+			const auto manualProtected = Portal::Doors::ProtectedObjects(key);
+			const auto autoProtected = Portal::Manager::AutoProtectedRocks(key);
+			const auto manualHidden = Portal::Doors::HiddenObjects(key);
+			const auto autoHidden = Portal::Manager::AutoHiddenPlugs(key);
+			const auto suppressedAutoProtect = Portal::Manager::SuppressedAutoProtectedRocks(key);
+			const auto suppressedAutoHide = Portal::Manager::SuppressedAutoHiddenPlugs(key);
+
 			const bool srcOutdoors = Outdoors(source);
 			bool       separate = Portal::Doors::HasSeparateSideWindow(sourceId);
 			if (ImGui::Checkbox(T::Label("door.separate_side"), &separate)) {
@@ -784,6 +951,26 @@ namespace
 					MarkUnsaved(key);
 					SetToast(T::Text("mouse_ed.toast_copied_other"));
 				}
+			}
+
+			auto w = Portal::Doors::SideWindow(sourceId, key);
+			{
+				const char* shapeNameKey = w.shape == Portal::Doors::PortalShape::kArch ? "mouse_ed.shape_arch"
+				                         : w.shape == Portal::Doors::PortalShape::kOval ? "mouse_ed.shape_oval"
+				                         : w.shape == Portal::Doors::PortalShape::kCustom ? "door.shape_custom"
+				                         : w.shape == Portal::Doors::PortalShape::kFreeform ? "mouse_ed.shape_freeform"
+				                         : "mouse_ed.shape_rect";
+				const auto modeLine = isAutoShape ? T::Format("mouse_ed.mode_auto", autoVerts)
+				                                  : T::Format("mouse_ed.mode_manual", T::Text(shapeNameKey));
+				ImGui::PushStyleColor(ImGuiCol_Text, isAutoShape ? ImVec4(0.42f, 0.96f, 0.62f, 1.0f) : ImVec4(0.48f, 0.85f, 1.0f, 1.0f));
+				ImGui::TextUnformatted(modeLine.c_str());
+				ImGui::PopStyleColor();
+				const auto countsLine = T::Format("mouse_ed.status_counts",
+					manualProtected.size() + autoProtected.size(), autoProtected.size(),
+					manualHidden.size() + autoHidden.size(), autoHidden.size());
+				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.80f, 0.84f, 1.0f));
+				ImGui::TextUnformatted(countsLine.c_str());
+				ImGui::PopStyleColor();
 			}
 
 			ImGui::Separator();
@@ -826,8 +1013,39 @@ namespace
 			}
 			ImGui::PopStyleColor();
 
+			if (isCave) {
+				ImGui::SameLine();
+				ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.48f, 0.38f, 1.0f));
+				if (ImGui::Button(T::Label("mouse_ed.rescan_arch"))) {
+					PushWindowUndo(key, sourceId, w);
+					w.shape = Portal::Doors::PortalShape::kRectangle;
+					w.freeformInit = false;
+					w.topLeftCut = w.topRightCut = w.bottomLeftCut = w.bottomRightCut = 0.0f;
+					Portal::Doors::SetSideWindow(sourceId, key, w);
+					Portal::Doors::InvalidateAutoCaves();
+					Portal::Manager::TriggerCaveRescan(key);
+					MarkUnsaved(key);
+					SetToast(T::Text("mouse_ed.toast_rescanned"));
+				}
+				ImGui::PopStyleColor();
+			}
+
+			ImGui::BeginDisabled(!Render::Backend::ShapesDoorways());
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.46f, 0.28f, 1.0f));
+			if (ImGui::Button(T::Label("mouse_ed.convert_auto_7"))) {
+				PushWindowUndo(key, sourceId, w);
+				if (Portal::Doors::ConvertShapeToFreeform7(sourceId, target->shape, w)) {
+					Portal::Doors::SetSideWindow(sourceId, key, w);
+					MarkUnsaved(key);
+					activeTool = MouseTool::kEdit;
+					mouseDrag = {};
+					SetToast(T::Text("mouse_ed.toast_converted_7"));
+				}
+			}
+			ImGui::PopStyleColor();
+			ImGui::EndDisabled();
+
 			// Quick shape buttons.
-			auto w = Portal::Doors::SideWindow(sourceId, key);
 			auto shapeBtn = [&](Portal::Doors::PortalShape a_shape, const char* a_labelKey) {
 				const bool active = (w.shape == a_shape);
 				if (active) {
@@ -916,6 +1134,17 @@ namespace
 			if (tbChanged) {
 				Portal::Doors::SetSideWindow(sourceId, key, w);
 				MarkUnsaved(key);
+			}
+
+			ImGui::Separator();
+
+			if (ImGui::CollapsingHeader(T::Label("mouse_ed.auto_inspector"))) {
+				ImGui::Checkbox(T::Label("mouse_ed.highlight_objects"), &highlightAutoObjectsInF8);
+				RenderAutoObjectLists(key, sourceId, true,
+					Portal::Manager::AutoProtectedRocks(key),
+					Portal::Manager::AutoHiddenPlugs(key),
+					Portal::Manager::SuppressedAutoProtectedRocks(key),
+					Portal::Manager::SuppressedAutoHiddenPlugs(key));
 			}
 
 			ImGui::Separator();
@@ -1019,6 +1248,21 @@ namespace
 				return;
 			}
 			mouseDrag = {};
+		}
+
+		// Optional F8 diagnostic bounding-box highlight for manual & automatic protected/hidden objects.
+		if (highlightAutoObjectsInF8) {
+			const auto drawIds = [&](const std::vector<RE::FormID>& a_ids, ImU32 a_col) {
+				for (const auto refId : a_ids) {
+					if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(refId)) {
+						DrawRefBounds3D(draw, *cam, viewport->Size, ref, a_col);
+					}
+				}
+			};
+			drawIds(Portal::Doors::ProtectedObjects(key), Col32(70, 255, 130, 210));
+			drawIds(Portal::Manager::AutoProtectedRocks(key), Col32(65, 215, 255, 210));
+			drawIds(Portal::Doors::HiddenObjects(key), Col32(255, 150, 55, 200));
+			drawIds(Portal::Manager::AutoHiddenPlugs(key), Col32(255, 110, 170, 210));
 		}
 
 		// Draw live portal polygon on the 3D background canvas.
@@ -1339,12 +1583,20 @@ namespace
 			if (hitRef) {
 				const auto refId = hitRef->GetFormID();
 				const auto objName = DescribeObject(hitRef);
-				const auto protectedList = Portal::Doors::ProtectedObjects(key);
-				const bool alreadyProtected = std::ranges::contains(protectedList, refId);
-				const ImU32 boxCol = isProtect ? (alreadyProtected ? Col32(70, 255, 130, 235) : Col32(75, 210, 255, 235)) : Col32(255, 160, 65, 235);
+				const auto manualProtected = Portal::Doors::ProtectedObjects(key);
+				const auto autoProtected = Portal::Manager::AutoProtectedRocks(key);
+				const bool alreadyManualProtected = std::ranges::contains(manualProtected, refId);
+				const bool alreadyAutoProtected = !alreadyManualProtected && std::ranges::contains(autoProtected, refId);
+				const ImU32 boxCol = isProtect
+				                       ? (alreadyManualProtected ? Col32(70, 255, 130, 235)
+				                          : alreadyAutoProtected ? Col32(65, 240, 215, 235)
+				                          : Col32(75, 210, 255, 235))
+				                       : Col32(255, 160, 65, 235);
 				DrawRefBounds3D(draw, *cam, viewport->Size, hitRef, boxCol);
 				const std::string action = isProtect
-				                             ? T::Text(alreadyProtected ? "mouse_ed.cursor_protect_remove" : "mouse_ed.cursor_protect_add")
+				                             ? T::Text(alreadyManualProtected ? "mouse_ed.cursor_protect_remove"
+				                                       : alreadyAutoProtected ? "mouse_ed.cursor_auto_protect_remove"
+				                                       : "mouse_ed.cursor_protect_add")
 				                             : T::Text("mouse_ed.cursor_hide");
 				DrawFloatingBadge(draw, ImVec2(mousePos.x + 18.0f, mousePos.y + 18.0f),
 					std::format("{}\n{}", objName, action), accentCol, Col32(240, 250, 255, 255), viewport->Size);
@@ -1355,22 +1607,30 @@ namespace
 						e.key = key;
 						e.source = sourceId;
 						e.rockRef = refId;
-						if (alreadyProtected) {
+						if (alreadyManualProtected) {
 							Portal::Doors::RemoveProtectedObject(key, refId);
 							Portal::Manager::SyncProtectedObjects(key);
 							e.kind = UndoEntry::Kind::kProtectRemove;
 							SetToast(T::Format("mouse_ed.toast_unprotected", objName));
+							MarkUnsaved(key);
+						} else if (alreadyAutoProtected) {
+							Portal::Manager::SetAutoProtectSuppressed(key, refId, true);
+							e.kind = UndoEntry::Kind::kAutoProtectSuppress;
+							SetToast(T::Format("mouse_ed.toast_auto_rock_off", objName));
 						} else {
+							Portal::Manager::SetAutoProtectSuppressed(key, refId, false);
 							Portal::Doors::AddProtectedObject(key, refId);
 							Portal::Manager::RestoreHiddenObjectNow(refId);
 							Portal::Manager::SyncProtectedObjects(key);
 							e.kind = UndoEntry::Kind::kProtectAdd;
 							SetToast(T::Format("mouse_ed.toast_protected", objName));
+							MarkUnsaved(key);
 						}
 						PushUndo(e);
-						MarkUnsaved(key);
 					} else {
+						Portal::Manager::SetAutoHideSuppressed(key, refId, false);
 						Portal::Doors::AddHiddenObject(key, refId);
+						Portal::Manager::RestoreHiddenObjectNow(refId);
 						Portal::Manager::SyncProtectedObjects(key);
 						Portal::Manager::SyncHiddenObjects(key);
 						UndoEntry e;
@@ -1427,6 +1687,27 @@ namespace
 		Help("settings.seamless_caves_help");
 
 		ImGui::BeginDisabled(!seamlessCaves);
+		bool autoHidePlugs = Portal::Manager::AutoHideCavePlugs();
+		if (ImGui::Checkbox(T::Label("settings.auto_hide_cave_plugs"), &autoHidePlugs)) {
+			Portal::Manager::SetAutoHideCavePlugs(autoHidePlugs);
+			Save(L"bAutoHideCavePlugs", autoHidePlugs ? 1 : 0);
+		}
+		Help("settings.auto_hide_cave_plugs_help");
+
+		bool autoProtectRocks = Portal::Manager::AutoProtectCaveRocks();
+		if (ImGui::Checkbox(T::Label("settings.auto_protect_cave_rocks"), &autoProtectRocks)) {
+			Portal::Manager::SetAutoProtectCaveRocks(autoProtectRocks);
+			Save(L"bAutoProtectCaveRocks", autoProtectRocks ? 1 : 0);
+		}
+		Help("settings.auto_protect_cave_rocks_help");
+
+		bool autoFitShape = Portal::Doors::AutoFitCaveShape();
+		if (ImGui::Checkbox(T::Label("settings.auto_fit_cave_shape"), &autoFitShape)) {
+			Portal::Doors::SetAutoFitCaveShape(autoFitShape);
+			Save(L"bAutoFitCaveShape", autoFitShape ? 1 : 0);
+		}
+		Help("settings.auto_fit_cave_shape_help");
+
 		float caveInset = Portal::Doors::CaveInsetPercent();
 		if (SliderFloatLabeled("settings.cave_inset", &caveInset, 15.0f, 95.0f, "%.0f%%")) {
 			Portal::Doors::SetCaveInsetPercent(caveInset);
@@ -1483,6 +1764,20 @@ namespace
 				ImGui::SetTooltip("%s", T::Text("settings.walk_into_rooms_tooltip"));
 			}
 			Help("settings.walk_into_rooms_help");
+
+			bool splitLoad = Portal::Manager::SplitCrossingLoad();
+			if (ImGui::Checkbox(T::Label("settings.split_crossing"), &splitLoad)) {
+				Portal::Manager::SetSplitCrossingLoad(splitLoad);
+				Save(L"bSplitCrossingLoad", splitLoad ? 1 : 0);
+			}
+			Help("settings.split_crossing_help");
+
+			bool smoothLight = Portal::Manager::SmoothLightTransition();
+			if (ImGui::Checkbox(T::Label("settings.smooth_light"), &smoothLight)) {
+				Portal::Manager::SetSmoothLightTransition(smoothLight);
+				Save(L"bSmoothLightTransition", smoothLight ? 1 : 0);
+			}
+			Help("settings.smooth_light_help");
 
 			bool smoothAudio = Portal::Manager::SmoothCaveAudio();
 			if (ImGui::Checkbox(T::Label("settings.smooth_cave_audio"), &smoothAudio)) {
@@ -1619,7 +1914,7 @@ namespace
 		ImGui::PopItemWidth();
 	}
 
-	void RenderWindowEditor(RE::FormID a_key, RE::FormID a_source, RE::FormID a_linked, bool a_sourceOutdoors)
+	void RenderWindowEditor(RE::FormID a_key, RE::FormID a_source, RE::FormID a_linked, bool a_sourceOutdoors, const Portal::Manager::PortalTarget& a_target)
 	{
 		hoveredPointIdx = -1;
 		bool separate = Portal::Doors::HasSeparateSideWindow(a_source);
@@ -1705,6 +2000,30 @@ namespace
 				Portal::Doors::SeedFreeformPoints(w, 0);
 			}
 			changed = true;
+		}
+		ImGui::EndDisabled();
+		{
+			auto* srcRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_source);
+			auto* lnkRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_linked);
+			const bool isCave = Portal::Doors::IsAutoCave(srcRef) || Portal::Doors::IsAutoCave(lnkRef);
+			if (isCave) {
+				if (ImGui::Button(T::Label("mouse_ed.rescan_arch"))) {
+					w.shape = Portal::Doors::PortalShape::kRectangle;
+					w.freeformInit = false;
+					tlCut = trCut = blCut = brCut = 0.0f;
+					Portal::Doors::InvalidateAutoCaves();
+					Portal::Manager::TriggerCaveRescan(a_key);
+					changed = true;
+				}
+				ImGui::SameLine();
+			}
+		}
+		ImGui::BeginDisabled(!shapes);
+		if (ImGui::Button(T::Label("mouse_ed.convert_auto_7"))) {
+			if (Portal::Doors::ConvertShapeToFreeform7(a_source, a_target.shape, w)) {
+				tlCut = trCut = blCut = brCut = 0.0f;
+				changed = true;
+			}
 		}
 		Help("door.shape_help");
 
@@ -1926,6 +2245,7 @@ namespace
 			ImGui::TextUnformatted(T::Format("door.hidden_aim", DescribeObject(hitRef)).c_str());
 			if (ImGui::Button(T::Label("door.protect_add"))) {
 				const auto refId = hitRef->GetFormID();
+				Portal::Manager::SetAutoProtectSuppressed(a_key, refId, false);
 				Portal::Doors::AddProtectedObject(a_key, refId);
 				Portal::Manager::RestoreHiddenObjectNow(refId);
 				Portal::Manager::SyncProtectedObjects(a_key);
@@ -1934,7 +2254,9 @@ namespace
 			ImGui::SameLine();
 			if (ImGui::Button(T::Label("door.hidden_add"))) {
 				const auto refId = hitRef->GetFormID();
+				Portal::Manager::SetAutoHideSuppressed(a_key, refId, false);
 				Portal::Doors::AddHiddenObject(a_key, refId);
+				Portal::Manager::RestoreHiddenObjectNow(refId);
 				Portal::Manager::SyncProtectedObjects(a_key);
 				Portal::Manager::SyncHiddenObjects(a_key);
 				MarkUnsaved(a_key);
@@ -1985,6 +2307,15 @@ namespace
 				Portal::Doors::ClearHiddenObjects(a_key);
 				MarkUnsaved(a_key);
 			}
+		}
+
+		ImGui::NewLine();
+		if (ImGui::CollapsingHeader(T::Label("mouse_ed.auto_inspector"))) {
+			RenderAutoObjectLists(a_key, a_source, false,
+				Portal::Manager::AutoProtectedRocks(a_key),
+				Portal::Manager::AutoHiddenPlugs(a_key),
+				Portal::Manager::SuppressedAutoProtectedRocks(a_key),
+				Portal::Manager::SuppressedAutoHiddenPlugs(a_key));
 		}
 	}
 
@@ -2126,7 +2457,7 @@ namespace
 		ImGui::NewLine();
 
 		if (Folded("door.window_section", true)) {
-			RenderWindowEditor(key, source->GetFormID(), linked->GetFormID(), Outdoors(source));
+			RenderWindowEditor(key, source->GetFormID(), linked->GetFormID(), Outdoors(source), *target);
 			ImGui::NewLine();
 		}
 		if (Folded("door.alignment_section", false)) {

@@ -782,7 +782,7 @@ namespace
 		{
 			auto* search = original(a_search, a_fighter, a_target, a_radius);
 			if (chase && a_target == chase->target) {
-				search->target_formid = a_fighter->GetFormID();
+				search->targetFormID = a_fighter->GetFormID();
 			}
 			return search;
 		}
@@ -1250,11 +1250,11 @@ namespace Portal::Sight
 					advance["path"] = { data.path->state, data.path->last_state };
 				}
 				if (node == "Advance" && data.searchResult) {
-					const auto& around = data.searchResult->search->P;
+					const auto& around = data.searchResult->search->searchOrigin;
 					advance["around"] = { around.x, around.y, around.z };
-					advance["reach"] = data.searchResult->search->r;
-					if (const auto* place = data.searchResult->ans) {
-						advance["place"] = { place->V.x, place->V.y, place->V.z };
+					advance["reach"] = data.searchResult->search->radius;
+					if (const auto* place = data.searchResult->location.get()) {
+						advance["place"] = { place->offset.x, place->offset.y, place->offset.z };
 					}
 				}
 			}

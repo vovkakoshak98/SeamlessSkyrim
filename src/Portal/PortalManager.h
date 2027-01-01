@@ -170,10 +170,22 @@ namespace Portal::Manager
 	// Scans foreground entrance rocks/arches framing a_shape and marks them protected (skipping unlit plugs, doors, actors, clutter, and floor).
 	// Returns newly added FormIDs for single-step Undo.
 	std::vector<RE::FormID>                   AutoProtectEntranceRocks(RE::FormID a_key, RE::FormID a_source, const ::Render::Doorway::Door& a_shape);
+	// Session diagnostics & per-object overrides for auto-hidden cave plugs and auto-protected arch rocks (used in F8 / Door menu).
+	[[nodiscard]] std::vector<RE::FormID>     AutoHiddenPlugs(RE::FormID a_key);
+	[[nodiscard]] std::vector<RE::FormID>     AutoProtectedRocks(RE::FormID a_key);
+	[[nodiscard]] std::vector<RE::FormID>     SuppressedAutoHiddenPlugs(RE::FormID a_key);
+	[[nodiscard]] std::vector<RE::FormID>     SuppressedAutoProtectedRocks(RE::FormID a_key);
+	void                                      SetAutoHideSuppressed(RE::FormID a_key, RE::FormID a_ref, bool a_suppressed);
+	void                                      SetAutoProtectSuppressed(RE::FormID a_key, RE::FormID a_ref, bool a_suppressed);
+	void                                      TriggerCaveRescan(RE::FormID a_key);
 
 	// Open cave support (AutoLoadDoor) and green portal highlight overlay settings.
 	void               SetSeamlessCaves(bool a_enabled);
 	[[nodiscard]] bool SeamlessCaves();
+	void               SetAutoHideCavePlugs(bool a_enabled);
+	[[nodiscard]] bool AutoHideCavePlugs();
+	void               SetAutoProtectCaveRocks(bool a_enabled);
+	[[nodiscard]] bool AutoProtectCaveRocks();
 	void               SetPortalHighlightOverlay(bool a_enabled);
 	[[nodiscard]] bool PortalHighlightOverlay();
 	void               SetMenuOverlayActive(bool a_active);
@@ -191,6 +203,11 @@ namespace Portal::Manager
 	// Experimental: walk into rooms without switching cell on the threshold.
 	void               SetWalkIntoRooms(bool a_enabled);
 	[[nodiscard]] bool WalkIntoRooms();
+	// Smooth crossing pacing, cave/door lighting & eye adaptation, cave ambient/wind audio.
+	void               SetSplitCrossingLoad(bool a_enabled);
+	[[nodiscard]] bool SplitCrossingLoad();
+	void               SetSmoothLightTransition(bool a_enabled);
+	[[nodiscard]] bool SmoothLightTransition();
 	// Cave ambient and wind audio.
 	void               SetSmoothCaveAudio(bool a_enabled);
 	[[nodiscard]] bool SmoothCaveAudio();

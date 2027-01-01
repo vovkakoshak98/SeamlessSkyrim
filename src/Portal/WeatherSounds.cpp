@@ -154,7 +154,7 @@ namespace Portal::WeatherSounds
 			float                       volume;
 		};
 		std::vector<Wanted> wanted;
-		if (heard > 0.0f) {
+		if (heard > 0.0f && sky) {
 			for (auto* weather : { sky->currentWeather, sky->lastWeather != sky->currentWeather ? sky->lastWeather : nullptr }) {
 				if (!weather) {
 					continue;

@@ -35,6 +35,7 @@ namespace Portal::Doors
 		std::recursive_mutex geometryLock;
 
 		// ---- Open cave (AutoLoadDoor) ray-fitted doorway frame --------------------------------
+		bool  autoFitCaveShape = true;   // radial 7-point arch + tunnel axis alignment
 		float caveInsetPercent = 62.0f;  // 15..95% of marker->door distance (deeper by default behind entrance rocks)
 		float caveWidthScale = 1.0f;     // 0.6..1.5
 		float caveHeightScale = 1.0f;    // 0.6..1.5
@@ -46,9 +47,14 @@ namespace Portal::Doors
 			RE::NiPoint3 inDir;
 			float        outYaw = 0.0f;
 			float        floorZ = 0.0f;
+			float        bottomZ = 0.0f;
 			float        halfWidth = 115.0f;
 			float        halfDepth = 16.0f;
 			float        halfHeight = 115.0f;
+			bool         hasAutoPoly = false;
+			int          autoVertexCount = 0;
+			float        autoPolyU[::Render::Doorway::kMaxEdgePlanes]{};
+			float        autoPolyV[::Render::Doorway::kMaxEdgePlanes]{};
 			bool         rayMeasured = false;
 		};
 
@@ -61,21 +67,39 @@ namespace Portal::Doors
 			       base->As<RE::TESObjectDOOR>()->flags.any(RE::TESObjectDOOR::Flag::kAutomatic);
 		}
 
-		std::optional<float> CaveRayDistance(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_dir, float a_maxDist)
+		std::optional<float> CaveRayStaticDistance(RE::bhkWorld* a_world, const RE::NiPoint3& a_from, const RE::NiPoint3& a_dir, float a_maxDist)
 		{
 			if (!a_world || a_maxDist <= 1.0f) {
 				return std::nullopt;
 			}
-			const float     scale = RE::bhkWorld::GetWorldScale();
-			const auto      to = a_from + a_dir * a_maxDist;
-			RE::bhkPickData pick;
-			pick.rayInput.from = RE::hkVector4(a_from.x * scale, a_from.y * scale, a_from.z * scale, 0.0f);
-			pick.rayInput.to = RE::hkVector4(to.x * scale, to.y * scale, to.z * scale, 0.0f);
-			pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kCharController);
-			if (!a_world->PickObject(pick) || !pick.rayOutput.HasHit()) {
-				return std::nullopt;
+			const float scale = RE::bhkWorld::GetWorldScale();
+			float       traveled = 0.0f;
+			for (int hop = 0; hop < 4 && traveled < a_maxDist - 1.0f; ++hop) {
+				const auto      from = a_from + a_dir * traveled;
+				const auto      to = a_from + a_dir * a_maxDist;
+				RE::bhkPickData pick;
+				pick.rayInput.from = RE::hkVector4(from.x * scale, from.y * scale, from.z * scale, 0.0f);
+				pick.rayInput.to = RE::hkVector4(to.x * scale, to.y * scale, to.z * scale, 0.0f);
+				pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kCharController);
+				if (!a_world->PickObject(pick) || !pick.rayOutput.HasHit() || !pick.rayOutput.rootCollidable) {
+					return std::nullopt;
+				}
+				const float rem = a_maxDist - traveled;
+				const float hitDist = traveled + std::clamp(pick.rayOutput.hitFraction * rem, 0.0f, rem);
+				const auto* hit = pick.rayOutput.rootCollidable;
+				auto*       ref = RE::TESHavokUtilities::FindCollidableRef(*hit);
+				constexpr std::int8_t kEntity = 1;  // hkpWorldObject::BroadPhaseType
+				auto*      body = hit->broadPhaseHandle.type == kEntity ? hit->GetOwner<RE::hkpRigidBody>() : nullptr;
+				const bool isDynamic = body && body->motion.type != RE::hkpMotion::MotionType::kFixed;
+				const bool  isActor = ref && ref->As<RE::Actor>() != nullptr;
+				const bool  isDoor = ref && ref->GetBaseObject() && ref->GetBaseObject()->Is(RE::FormType::Door);
+				const bool  isNonCol = hit->GetCollisionLayer() == RE::COL_LAYER::kNonCollidable;
+				if (!isDynamic && !isActor && !isDoor && !isNonCol) {
+					return std::clamp(hitDist, 0.0f, a_maxDist);
+				}
+				traveled = hitDist + 2.0f;
 			}
-			return std::clamp(pick.rayOutput.hitFraction * a_maxDist, 0.0f, a_maxDist);
+			return std::nullopt;
 		}
 
 		std::optional<AutoCaveBox> AutoCaveFrame(RE::TESObjectREFR* a_door)
@@ -89,8 +113,8 @@ namespace Portal::Doors
 			if (!back || !back->teleportData) {
 				return std::nullopt;
 			}
-			auto* cell = a_door->GetParentCell();
-			auto* world = (cell && cell->cellState.get() == RE::TESObjectCELL::CellState::kAttached) ? cell->GetbhkWorld() : nullptr;
+			auto*      cell = a_door->GetParentCell();
+			auto*      world = (cell && cell->cellState.get() == RE::TESObjectCELL::CellState::kAttached) ? cell->GetbhkWorld() : nullptr;
 			const auto id = a_door->GetFormID();
 			if (world) {
 				std::scoped_lock lock(geometryLock);
@@ -99,35 +123,139 @@ namespace Portal::Doors
 				}
 			}
 			const auto&        markerPos = back->teleportData->position;
-			const float        outYaw = back->teleportData->rotation.z;
-			const RE::NiPoint3 inDir{ -std::sin(outYaw), -std::cos(outYaw), 0.0f };
-			const RE::NiPoint3 right{ -inDir.y, inDir.x, 0.0f };
+			const float        markerOutYaw = back->teleportData->rotation.z;
+			const RE::NiPoint3 markerInDir{ -std::sin(markerOutYaw), -std::cos(markerOutYaw), 0.0f };
+			// Handedness matches BuildDoorwayShape's baseRight = { baseInward.y, -baseInward.x, 0 }.
+			const RE::NiPoint3 markerRight{ markerInDir.y, -markerInDir.x, 0.0f };
 			const auto         doorPos = a_door->GetPosition();
 			const float        horizDist = std::hypot(doorPos.x - markerPos.x, doorPos.y - markerPos.y);
 			float              inset = std::clamp(horizDist * (caveInsetPercent / 100.0f), 120.0f, 520.0f);
 
 			AutoCaveBox box;
-			box.inDir = inDir;
-			box.right = right;
-			box.outYaw = outYaw;
+			box.inDir = markerInDir;
+			box.right = markerRight;
+			box.outYaw = markerOutYaw;
 			box.halfDepth = 16.0f;
 
 			if (!world) {
 				box.floorZ = markerPos.z;
+				box.bottomZ = markerPos.z - 14.0f;
 				box.halfWidth = 115.0f * caveWidthScale;
 				box.halfHeight = 115.0f * caveHeightScale;
-				box.center = { markerPos.x + inDir.x * inset, markerPos.y + inDir.y * inset, box.floorZ + box.halfHeight - 2.0f };
+				box.center = { markerPos.x + markerInDir.x * inset, markerPos.y + markerInDir.y * inset, box.bottomZ + box.halfHeight };
 				box.rayMeasured = false;
 				return box;
 			}
 
-			// 3-ray wall probe so a single protruding side boulder does not push the portal out into the foreground.
+			int        totalHits = 0;
+			const auto castStatic = [&](const RE::NiPoint3& a_from, const RE::NiPoint3& a_dir, float a_maxDist) {
+				const auto hit = CaveRayStaticDistance(world, a_from, a_dir, a_maxDist);
+				if (hit) {
+					++totalHits;
+				}
+				return hit;
+			};
+
+			const float markerFloorZ = [&]() {
+				if (const auto hit = castStatic({ markerPos.x, markerPos.y, markerPos.z + 120.0f }, { 0.0f, 0.0f, -1.0f }, 280.0f)) {
+					return (markerPos.z + 120.0f) - *hit;
+				}
+				return markerPos.z;
+			}();
+
+			// ---- Tunnel axis alignment (align inward normal to actual cave walls instead of crooked marker) ----
+			float outYaw = markerOutYaw;
+			float deltaYaw = 0.0f;
+			if (autoFitCaveShape) {
+				const float        fanMax = std::clamp(inset + 80.0f, 180.0f, 480.0f);
+				const RE::NiPoint3 fanOrigin{ markerPos.x, markerPos.y, markerFloorZ + 95.0f };
+				constexpr int      kFanDegs[]{ -24, -18, -12, -6, 0, 6, 12, 18, 24 };
+				float              fanClear[std::size(kFanDegs)]{};
+				float              bestClear = 0.0f;
+				float              centerClear = 0.0f;
+				for (std::size_t i = 0; i < std::size(kFanDegs); ++i) {
+					const float        rad = RE::deg_to_rad(static_cast<float>(kFanDegs[i]));
+					const RE::NiPoint3 dir{ -std::sin(markerOutYaw + rad), -std::cos(markerOutYaw + rad), 0.0f };
+					const float        dist = castStatic(fanOrigin, dir, fanMax).value_or(fanMax);
+					fanClear[i] = dist;
+					bestClear = std::max(bestClear, dist);
+					if (kFanDegs[i] == 0) {
+						centerClear = dist;
+					}
+				}
+
+				bool acceptedWallAxis = false;
+				const auto probeWallPair = [&](float a_depth, float& a_left, float& a_right) -> bool {
+					const RE::NiPoint3 base{ markerPos.x + markerInDir.x * a_depth, markerPos.y + markerInDir.y * a_depth, markerFloorZ };
+					const auto         sideAt = [&](const RE::NiPoint3& a_sideDir) -> std::optional<float> {
+						float vals[2]{};
+						int   n = 0;
+						for (const float h : { 75.0f, 125.0f }) {
+							if (const auto hit = castStatic({ base.x, base.y, base.z + h }, a_sideDir, 240.0f)) {
+								vals[n++] = *hit;
+							}
+						}
+						if (n == 0) {
+							return std::nullopt;
+						}
+						return n == 2 ? std::min(vals[0], vals[1]) : vals[0];
+					};
+					const auto l = sideAt(markerRight * -1.0f);
+					const auto r = sideAt(markerRight);
+					if (!l || !r) {
+						return false;
+					}
+					const float width = *l + *r;
+					if (width < 75.0f || width > 380.0f) {
+						return false;
+					}
+					a_left = *l;
+					a_right = *r;
+					return true;
+				};
+				const float d1 = std::max(30.0f, inset * 0.40f);
+				const float d2 = std::max(d1 + 45.0f, inset * 0.90f);
+				float       l1 = 0.0f, r1 = 0.0f, l2 = 0.0f, r2 = 0.0f;
+				if (probeWallPair(d1, l1, r1) && probeWallPair(d2, l2, r2)) {
+					const float m1 = 0.5f * (r1 - l1);
+					const float m2 = 0.5f * (r2 - l2);
+					const float wallDelta = std::clamp(std::atan2(m2 - m1, d2 - d1), -RE::deg_to_rad(22.0f), RE::deg_to_rad(22.0f));
+					const RE::NiPoint3 wallDir{ -std::sin(markerOutYaw + wallDelta), -std::cos(markerOutYaw + wallDelta), 0.0f };
+					const float        wallClear = castStatic(fanOrigin, wallDir, fanMax).value_or(fanMax);
+					if (wallClear >= bestClear * 0.85f) {
+						deltaYaw = wallDelta;
+						acceptedWallAxis = true;
+					}
+				}
+				if (!acceptedWallAxis && (bestClear - centerClear) >= 35.0f) {
+					float sumRad = 0.0f;
+					int   count = 0;
+					for (std::size_t i = 0; i < std::size(kFanDegs); ++i) {
+						if (fanClear[i] >= bestClear * 0.92f) {
+							sumRad += RE::deg_to_rad(static_cast<float>(kFanDegs[i]));
+							++count;
+						}
+					}
+					if (count > 0) {
+						deltaYaw = std::clamp(sumRad / static_cast<float>(count), -RE::deg_to_rad(18.0f), RE::deg_to_rad(18.0f));
+					}
+				}
+				outYaw = markerOutYaw + deltaYaw;
+			}
+
+			const RE::NiPoint3 inDir{ -std::sin(outYaw), -std::cos(outYaw), 0.0f };
+			const RE::NiPoint3 right{ inDir.y, -inDir.x, 0.0f };
+			box.inDir = inDir;
+			box.right = right;
+			box.outYaw = outYaw;
+
+			// 3-ray depth safety probe so a single protruding side boulder does not push the portal out into the foreground.
 			{
 				bool  allBlocked = true;
 				float furthestHit = 0.0f;
 				for (const float sideOffset : { -35.0f, 0.0f, 35.0f }) {
-					const RE::NiPoint3 origin{ markerPos.x + right.x * sideOffset, markerPos.y + right.y * sideOffset, markerPos.z + 90.0f };
-					if (const auto hit = CaveRayDistance(world, origin, inDir, inset + 30.0f)) {
+					const RE::NiPoint3 origin{ markerPos.x + right.x * sideOffset, markerPos.y + right.y * sideOffset, markerFloorZ + 90.0f };
+					if (const auto hit = castStatic(origin, inDir, inset + 30.0f)) {
 						if (*hit < inset + 10.0f) {
 							furthestHit = std::max(furthestHit, *hit);
 						} else {
@@ -144,25 +272,11 @@ namespace Portal::Doors
 			float cx = markerPos.x + inDir.x * inset;
 			float cy = markerPos.y + inDir.y * inset;
 
-			const float floorZ = [&]() {
-				if (const auto hit = CaveRayDistance(world, { cx, cy, markerPos.z + 180.0f }, { 0.0f, 0.0f, -1.0f }, 380.0f)) {
-					return (markerPos.z + 180.0f) - *hit;
-				}
-				return markerPos.z;
-			}();
-
-			const float ceilZ = [&]() {
-				if (const auto hit = CaveRayDistance(world, { cx, cy, floorZ + 55.0f }, { 0.0f, 0.0f, 1.0f }, 280.0f)) {
-					return std::clamp(floorZ + 55.0f + *hit, floorZ + 145.0f, floorZ + 260.0f);
-				}
-				return floorZ + 220.0f;
-			}();
-
 			const auto measureSide = [&](const RE::NiPoint3& a_sideDir) {
 				float best = 0.0f;
 				bool  any = false;
 				for (const float h : { 70.0f, 125.0f }) {
-					if (const auto hit = CaveRayDistance(world, { cx, cy, floorZ + h }, a_sideDir, 220.0f)) {
+					if (const auto hit = castStatic({ cx, cy, markerFloorZ + h }, a_sideDir, 220.0f)) {
 						best = any ? std::max(best, *hit) : *hit;
 						any = true;
 					}
@@ -174,28 +288,220 @@ namespace Portal::Doors
 			const float lateralShift = std::clamp(0.5f * (rightDist - leftDist), -75.0f, 75.0f);
 			cx += right.x * lateralShift;
 			cy += right.y * lateralShift;
+			const float initHalfW = std::clamp(0.5f * (leftDist + rightDist), 65.0f, 175.0f);
 
-			const float halfWidth = std::clamp((0.5f * (leftDist + rightDist) + 12.0f) * caveWidthScale, 65.0f, 175.0f);
-			const float bottom = floorZ - 2.0f;
-			const float top = floorZ + std::clamp((ceilZ - floorZ + 8.0f) * caveHeightScale, 130.0f, 270.0f);
-
-			box.floorZ = floorZ;
-			box.halfWidth = halfWidth;
-			box.halfHeight = 0.5f * (top - bottom);
-			box.center = { cx, cy, 0.5f * (bottom + top) };
-			box.rayMeasured = true;
-
+			// ---- Multi-point floor grounding (eliminates floating black gap under the threshold) ----
+			float floorMedianZ = markerFloorZ;
+			float floorLowZ = markerFloorZ;
 			{
+				const float        startZ = markerFloorZ + 180.0f;
+				const float        spanSide = std::min(initHalfW * 0.70f, 95.0f);
+				std::vector<float> validHits;
+				validHits.reserve(7);
+				const auto sampleFloor = [&](float a_side, float a_depth) {
+					const RE::NiPoint3 origin{ cx + right.x * a_side + inDir.x * a_depth, cy + right.y * a_side + inDir.y * a_depth, startZ };
+					if (const auto hit = castStatic(origin, { 0.0f, 0.0f, -1.0f }, 380.0f)) {
+						const float z = startZ - *hit;
+						if (z >= markerFloorZ - 140.0f && z <= markerFloorZ + 90.0f) {
+							validHits.push_back(z);
+						}
+					}
+				};
+				for (const float frac : { -0.65f, -0.32f, 0.0f, 0.32f, 0.65f }) {
+					sampleFloor(frac * spanSide, 0.0f);
+				}
+				sampleFloor(0.0f, -18.0f);
+				sampleFloor(0.0f, 18.0f);
+				if (!validHits.empty()) {
+					auto sorted = validHits;
+					std::ranges::sort(sorted);
+					floorMedianZ = sorted[sorted.size() / 2];
+					floorLowZ = std::max(sorted.front(), floorMedianZ - 48.0f);
+				}
+			}
+			const float bottomZ = std::min(floorLowZ, floorMedianZ) - 14.0f;
+
+			const float ceilZ = [&]() {
+				if (const auto hit = castStatic({ cx, cy, floorMedianZ + 55.0f }, { 0.0f, 0.0f, 1.0f }, 280.0f)) {
+					return std::clamp(floorMedianZ + 55.0f + *hit, floorMedianZ + 145.0f, floorMedianZ + 265.0f);
+				}
+				return floorMedianZ + 220.0f;
+			}();
+
+			box.floorZ = floorMedianZ;
+			box.bottomZ = bottomZ;
+			box.hasAutoPoly = false;
+			box.autoVertexCount = 0;
+
+			if (autoFitCaveShape) {
+				// ---- Radial 7-point arch scan matching real tunnel cross-section ----
+				const float        fanZ = floorMedianZ + std::clamp((ceilZ - floorMedianZ) * 0.42f, 55.0f, 110.0f);
+				const RE::NiPoint3 fanOrigin{ cx, cy, fanZ };
+				constexpr float    kMaxRadial = 240.0f;
+				constexpr int      kArchSamples = 19;  // 0, 10, ..., 180 deg
+
+				std::optional<float> archRaw[kArchSamples];
+				std::vector<float>   allValid;
+				allValid.reserve(kArchSamples + 2);
+				const auto castAngle = [&](float a_deg) -> std::optional<float> {
+					const float        rad = RE::deg_to_rad(a_deg);
+					const RE::NiPoint3 dir = right * std::cos(rad) + RE::NiPoint3{ 0.0f, 0.0f, std::sin(rad) };
+					const auto         hit = castStatic(fanOrigin, dir, kMaxRadial);
+					if (hit) {
+						allValid.push_back(*hit);
+					}
+					return hit;
+				};
+				for (int i = 0; i < kArchSamples; ++i) {
+					archRaw[i] = castAngle(static_cast<float>(i * 10));
+				}
+				const auto lowRightRaw = castAngle(-12.0f);
+				const auto lowLeftRaw = castAngle(192.0f);
+
+				float fallbackR = 120.0f;
+				if (!allValid.empty()) {
+					std::ranges::sort(allValid);
+					fallbackR = std::clamp(allValid[allValid.size() / 2], 95.0f, 165.0f);
+				}
+
+				constexpr float kPad = 14.0f;
+				const auto      bandPoint = [&](int a_degStart, int a_degEnd) -> std::pair<float, float> {
+					struct Sample
+					{
+						float r;
+						float u;
+						float z;
+					};
+					std::vector<Sample> samples;
+					for (int i = 0; i < kArchSamples; ++i) {
+						const int deg = i * 10;
+						if (deg < a_degStart || deg > a_degEnd) {
+							continue;
+						}
+						const float rad = RE::deg_to_rad(static_cast<float>(deg));
+						const float r = archRaw[i].value_or(fallbackR);
+						samples.push_back({ r, std::cos(rad) * r, fanZ + std::sin(rad) * r });
+					}
+					if (samples.empty()) {
+						const float rad = RE::deg_to_rad(0.5f * static_cast<float>(a_degStart + a_degEnd));
+						samples.push_back({ fallbackR, std::cos(rad) * fallbackR, fanZ + std::sin(rad) * fallbackR });
+					}
+					std::ranges::sort(samples, [](const Sample& a, const Sample& b) { return a.r > b.r; });
+					const std::size_t take = std::min<std::size_t>(2, samples.size());
+					float             u = 0.0f, z = 0.0f;
+					for (std::size_t k = 0; k < take; ++k) {
+						u += samples[k].u;
+						z += samples[k].z;
+					}
+					u /= static_cast<float>(take);
+					z /= static_cast<float>(take);
+					u = std::clamp(u, -185.0f, 185.0f);
+					z = std::clamp(z, floorMedianZ + 45.0f, floorMedianZ + 275.0f);
+					float du = u;
+					float dz = z - fanZ;
+					const float len = std::hypot(du, dz);
+					if (len > 1e-3f) {
+						u = std::clamp(u + (du / len) * kPad, -195.0f, 195.0f);
+						z = std::clamp(z + (dz / len) * kPad, floorMedianZ + 45.0f, floorMedianZ + 280.0f);
+					}
+					return { u, z };
+				};
+
+				const float rightLower = std::max(archRaw[0].value_or(rightDist), lowRightRaw.value_or(rightDist) * std::cos(RE::deg_to_rad(12.0f)));
+				const float leftLower = std::max(archRaw[kArchSamples - 1].value_or(leftDist), lowLeftRaw.value_or(leftDist) * std::cos(RE::deg_to_rad(12.0f)));
+
+				std::array<std::pair<float, float>, 7> anchors{};
+				anchors[0] = { -std::clamp(leftLower + kPad, 65.0f, 185.0f), bottomZ };
+				anchors[1] = { std::clamp(rightLower + kPad, 65.0f, 185.0f), bottomZ };
+				anchors[2] = bandPoint(15, 35);
+				anchors[3] = bandPoint(50, 70);
+				anchors[4] = bandPoint(80, 100);
+				anchors[4].second = std::clamp(std::max(anchors[4].second, ceilZ + 6.0f), floorMedianZ + 145.0f, floorMedianZ + 280.0f);
+				anchors[5] = bandPoint(110, 130);
+				anchors[6] = bandPoint(145, 165);
+
+				// Apply width scale around center and height scale anchored at bottomZ so the threshold stays grounded.
+				float minU = FLT_MAX, maxU = -FLT_MAX, minZ = FLT_MAX, maxZ = -FLT_MAX;
+				for (auto& [u, z] : anchors) {
+					u *= caveWidthScale;
+					z = bottomZ + (z - bottomZ) * caveHeightScale;
+					minU = std::min(minU, u);
+					maxU = std::max(maxU, u);
+					minZ = std::min(minZ, z);
+					maxZ = std::max(maxZ, z);
+				}
+
+				const float midU = 0.5f * (minU + maxU);
+				const float midZ = 0.5f * (minZ + maxZ);
+				const float rawHalfW = 0.5f * (maxU - minU);
+				const float rawHalfH = 0.5f * (maxZ - minZ);
+				const float maxHalfW = 190.0f * std::max(1.0f, caveWidthScale);
+				const float maxHalfH = 165.0f * std::max(1.0f, caveHeightScale);
+				box.halfWidth = std::clamp(rawHalfW, 65.0f, maxHalfW);
+				box.halfHeight = std::clamp(rawHalfH, 75.0f, maxHalfH);
+				const float fitScaleU = rawHalfW > box.halfWidth ? (box.halfWidth / rawHalfW) : 1.0f;
+				const float fitScaleV = rawHalfH > box.halfHeight ? (box.halfHeight / rawHalfH) : 1.0f;
+				box.bottomZ = minZ;
+				box.center = { cx + right.x * midU, cy + right.y * midU, midZ };
+
+				std::vector<std::pair<float, float>> pts;
+				pts.reserve(7);
+				for (const auto& [u, z] : anchors) {
+					pts.emplace_back((u - midU) * fitScaleU, (z - midZ) * fitScaleV);
+				}
+				std::ranges::sort(pts, [](const auto& a, const auto& b) {
+					return a.first != b.first ? a.first < b.first : a.second < b.second;
+				});
+				const auto cross2 = [](const std::pair<float, float>& o, const std::pair<float, float>& a, const std::pair<float, float>& b) {
+					return (a.first - o.first) * (b.second - o.second) - (a.second - o.second) * (b.first - o.first);
+				};
+				std::vector<std::pair<float, float>> hull;
+				hull.reserve(14);
+				for (const auto& p : pts) {
+					while (hull.size() >= 2 && cross2(hull[hull.size() - 2], hull.back(), p) <= 1e-3f) {
+						hull.pop_back();
+					}
+					hull.push_back(p);
+				}
+				const std::size_t lowerSize = hull.size() + 1;
+				for (auto it = pts.rbegin(); it != pts.rend(); ++it) {
+					while (hull.size() >= lowerSize && cross2(hull[hull.size() - 2], hull.back(), *it) <= 1e-3f) {
+						hull.pop_back();
+					}
+					hull.push_back(*it);
+				}
+				if (hull.size() > 1) {
+					hull.pop_back();
+				}
+				if (hull.size() >= 3 && hull.size() <= static_cast<std::size_t>(::Render::Doorway::kMaxEdgePlanes)) {
+					box.hasAutoPoly = true;
+					box.autoVertexCount = static_cast<int>(hull.size());
+					for (int i = 0; i < box.autoVertexCount; ++i) {
+						box.autoPolyU[i] = hull[static_cast<std::size_t>(i)].first;
+						box.autoPolyV[i] = hull[static_cast<std::size_t>(i)].second;
+					}
+				}
+			} else {
+				const float halfWidth = std::clamp((0.5f * (leftDist + rightDist) + 12.0f) * caveWidthScale, 65.0f, 175.0f);
+				const float top = bottomZ + std::clamp((ceilZ - bottomZ + 8.0f) * caveHeightScale, 140.0f, 280.0f);
+				box.halfWidth = halfWidth;
+				box.halfHeight = 0.5f * (top - bottomZ);
+				box.center = { cx, cy, 0.5f * (bottomZ + top) };
+			}
+
+			box.rayMeasured = (totalHits > 0);
+			if (box.rayMeasured) {
 				std::scoped_lock lock(geometryLock);
 				const auto       prev = autoCaveCache.find(id);
 				const bool       changed = prev == autoCaveCache.end() ||
 				                           prev->second.center.GetDistance(box.center) > 0.5f ||
 				                           std::abs(prev->second.halfWidth - box.halfWidth) > 0.5f ||
-				                           std::abs(prev->second.halfHeight - box.halfHeight) > 0.5f;
+				                           std::abs(prev->second.halfHeight - box.halfHeight) > 0.5f ||
+				                           prev->second.autoVertexCount != box.autoVertexCount;
 				autoCaveCache[id] = box;
 				if (changed) {
-					logger::info("portal: auto-cave {:08X} fitted at ({:.0f},{:.0f},{:.0f}) inset={:.0f} floorZ={:.0f} w={:.0f} h={:.0f} (L={:.0f} R={:.0f})",
-						id, box.center.x, box.center.y, box.center.z, inset, floorZ, box.halfWidth * 2.0f, box.halfHeight * 2.0f, leftDist, rightDist);
+					logger::info("portal: auto-cave {:08X} fitted at ({:.0f},{:.0f},{:.0f}) inset={:.0f} yawDelta={:.1f}deg floorZ={:.0f} bottomZ={:.0f} w={:.0f} h={:.0f} poly={}",
+						id, box.center.x, box.center.y, box.center.z, inset, RE::rad_to_deg(deltaYaw), floorMedianZ, box.bottomZ, box.halfWidth * 2.0f, box.halfHeight * 2.0f, box.autoVertexCount);
 				}
 			}
 			return box;
@@ -1322,6 +1628,7 @@ namespace Portal::Doors
 		std::mutex                                  correctionsLock;
 		std::unordered_map<RE::FormID, DoorData>    doorData;         // under correctionsLock
 		std::unordered_map<RE::FormID, WindowTune>  sideWindowTunes;  // under correctionsLock (per-side override on source door)
+		std::atomic<std::uint64_t>                  objectListsGen{ 1 };
 		bool                                        correctionsLoaded = false;
 
 		// The doors the mod ships with. Never written: an update replaces it, which would take the
@@ -1554,6 +1861,7 @@ namespace Portal::Doors
 			});
 			const auto shipped = doorData.size();
 			Apply(tunings);
+			objectListsGen.fetch_add(1, std::memory_order_relaxed);
 			logger::info("portal: settings loaded for {} door(s) as shipped, {} tuned by the player", shipped, doorData.size() - shipped);
 		}
 
@@ -1788,6 +2096,7 @@ namespace Portal::Doors
 		doorData.erase(a_door);
 		sideWindowTunes.erase(a_door);
 		sideWindowTunes.erase(a_other);
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 		logger::info("portal: door {:08X} reset to built-in defaults (unsaved)", a_door);
 	}
 
@@ -1884,6 +2193,7 @@ namespace Portal::Doors
 			data.hidden.push_back(a_ref);
 			logger::info("portal: door {:08X} marked object {:08X} hidden", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void RemoveHiddenObject(RE::FormID a_door, RE::FormID a_ref)
@@ -1894,6 +2204,7 @@ namespace Portal::Doors
 			std::erase(it->second.hidden, a_ref);
 			logger::info("portal: door {:08X} restored object {:08X}", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void ClearHiddenObjects(RE::FormID a_door)
@@ -1903,6 +2214,7 @@ namespace Portal::Doors
 		if (const auto it = doorData.find(a_door); it != doorData.end()) {
 			it->second.hidden.clear();
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 		logger::info("portal: door {:08X} cleared all hidden objects", a_door);
 	}
 
@@ -1921,6 +2233,7 @@ namespace Portal::Doors
 			data.protectedObjs.push_back(a_ref);
 			logger::info("portal: door {:08X} marked object {:08X} protected (occludes portal)", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void RemoveProtectedObject(RE::FormID a_door, RE::FormID a_ref)
@@ -1931,6 +2244,7 @@ namespace Portal::Doors
 			std::erase(it->second.protectedObjs, a_ref);
 			logger::info("portal: door {:08X} unprotected object {:08X}", a_door, a_ref);
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	void ClearProtectedObjects(RE::FormID a_door)
@@ -1940,22 +2254,193 @@ namespace Portal::Doors
 		if (const auto it = doorData.find(a_door); it != doorData.end()) {
 			it->second.protectedObjs.clear();
 		}
+		objectListsGen.fetch_add(1, std::memory_order_relaxed);
 		logger::info("portal: door {:08X} cleared all protected objects", a_door);
+	}
+
+	std::uint64_t ObjectListsGeneration()
+	{
+		return objectListsGen.load(std::memory_order_relaxed);
 	}
 
 	bool IsAutoCave(RE::TESObjectREFR* a_door) { return IsAutoCaveImpl(a_door); }
 
-	void  SetCaveInsetPercent(float a_percent) { caveInsetPercent = std::clamp(a_percent, 15.0f, 95.0f); }
+	void SetAutoFitCaveShape(bool a_enabled)
+	{
+		if (autoFitCaveShape != a_enabled) {
+			autoFitCaveShape = a_enabled;
+			InvalidateAutoCaves();
+		}
+	}
+	bool AutoFitCaveShape() { return autoFitCaveShape; }
+
+	void SetCaveInsetPercent(float a_percent)
+	{
+		const float v = std::clamp(a_percent, 15.0f, 95.0f);
+		if (caveInsetPercent != v) {
+			caveInsetPercent = v;
+			InvalidateAutoCaves();
+		}
+	}
 	float CaveInsetPercent() { return caveInsetPercent; }
-	void  SetCaveWidthScale(float a_scale) { caveWidthScale = std::clamp(a_scale, 0.6f, 1.5f); }
+	void SetCaveWidthScale(float a_scale)
+	{
+		const float v = std::clamp(a_scale, 0.6f, 1.5f);
+		if (caveWidthScale != v) {
+			caveWidthScale = v;
+			InvalidateAutoCaves();
+		}
+	}
 	float CaveWidthScale() { return caveWidthScale; }
-	void  SetCaveHeightScale(float a_scale) { caveHeightScale = std::clamp(a_scale, 0.6f, 1.5f); }
+	void SetCaveHeightScale(float a_scale)
+	{
+		const float v = std::clamp(a_scale, 0.6f, 1.5f);
+		if (caveHeightScale != v) {
+			caveHeightScale = v;
+			InvalidateAutoCaves();
+		}
+	}
 	float CaveHeightScale() { return caveHeightScale; }
 
 	void InvalidateAutoCaves()
 	{
 		std::scoped_lock lock(geometryLock);
 		autoCaveCache.clear();
+	}
+
+	bool IsUsingAutoCaveShape(RE::FormID a_source, RE::FormID a_key, int* a_outVertexCount)
+	{
+		if (!autoFitCaveShape || !::Render::Backend::ShapesDoorways()) {
+			return false;
+		}
+		const WindowTune w = SideWindow(a_source, a_key);
+		if (w.shape != PortalShape::kRectangle || w.freeformInit ||
+		    w.topLeftCut != 0.0f || w.topRightCut != 0.0f ||
+		    w.bottomLeftCut != 0.0f || w.bottomRightCut != 0.0f) {
+			return false;
+		}
+		auto* srcRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_source);
+		if (!srcRef || !IsAutoCaveImpl(srcRef)) {
+			return false;
+		}
+		const auto cave = AutoCaveFrame(srcRef);
+		if (!cave || !cave->hasAutoPoly || cave->autoVertexCount < 3 ||
+		    cave->autoVertexCount > ::Render::Doorway::kMaxEdgePlanes ||
+		    cave->halfWidth <= 1.0f || cave->halfHeight <= 1.0f) {
+			return false;
+		}
+		if (a_outVertexCount) {
+			*a_outVertexCount = cave->autoVertexCount;
+		}
+		return true;
+	}
+
+	bool ConvertShapeToFreeform7(RE::FormID a_source, const ::Render::Doorway::Door& a_currentShape, WindowTune& a_tune)
+	{
+		if (!::Render::Backend::ShapesDoorways()) {
+			return false;
+		}
+		std::vector<std::pair<float, float>> pts;
+		pts.reserve(7);
+
+		if (auto* srcRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_source); srcRef && IsAutoCaveImpl(srcRef)) {
+			if (const auto cave = AutoCaveFrame(srcRef);
+			    cave && cave->hasAutoPoly && cave->autoVertexCount >= 3 &&
+			    cave->autoVertexCount <= ::Render::Doorway::kMaxEdgePlanes &&
+			    cave->halfWidth > 1.0f && cave->halfHeight > 1.0f) {
+				for (int i = 0; i < cave->autoVertexCount; ++i) {
+					const float u = cave->autoPolyU[i] / cave->halfWidth;
+					const float v = cave->autoPolyV[i] / cave->halfHeight;
+					if (std::isfinite(u) && std::isfinite(v)) {
+						pts.emplace_back(u, v);
+					}
+				}
+			}
+		}
+
+		if (pts.size() < 3) {
+			pts.clear();
+			if (a_currentShape.vertexCount >= 3 &&
+			    a_currentShape.vertexCount <= ::Render::Doorway::kMaxEdgePlanes &&
+			    a_currentShape.halfWidth > 1.0f && a_currentShape.halfHeight > 1.0f) {
+				for (int i = 0; i < a_currentShape.vertexCount; ++i) {
+					const float u = a_currentShape.polyU[i] / a_currentShape.halfWidth;
+					const float v = a_currentShape.polyV[i] / a_currentShape.halfHeight;
+					if (std::isfinite(u) && std::isfinite(v)) {
+						pts.emplace_back(u, v);
+					}
+				}
+			}
+		}
+
+		bool validPoly = (pts.size() >= 3);
+		if (validPoly) {
+			float minU = pts[0].first, maxU = pts[0].first;
+			float minV = pts[0].second, maxV = pts[0].second;
+			for (const auto& [u, v] : pts) {
+				minU = std::min(minU, u);
+				maxU = std::max(maxU, u);
+				minV = std::min(minV, v);
+				maxV = std::max(maxV, v);
+			}
+			validPoly = (maxU - minU >= 0.05f && maxV - minV >= 0.05f);
+		}
+		if (!validPoly) {
+			pts.clear();
+			pts.emplace_back(-1.0f, -1.0f);
+			pts.emplace_back(1.0f, -1.0f);
+			pts.emplace_back(1.0f, 1.0f);
+			pts.emplace_back(-1.0f, 1.0f);
+		}
+
+		float cx = 0.0f, cy = 0.0f;
+		for (const auto& [u, v] : pts) {
+			cx += u;
+			cy += v;
+		}
+		cx /= static_cast<float>(pts.size());
+		cy /= static_cast<float>(pts.size());
+
+		while (pts.size() < 7) {
+			std::size_t bestIdx = 0;
+			float       bestLen = -1.0f;
+			for (std::size_t i = 0; i < pts.size(); ++i) {
+				const auto& a = pts[i];
+				const auto& b = pts[(i + 1) % pts.size()];
+				const float len = std::hypot(b.first - a.first, b.second - a.second);
+				if (len > bestLen) {
+					bestLen = len;
+					bestIdx = i;
+				}
+			}
+			const auto& a = pts[bestIdx];
+			const auto& b = pts[(bestIdx + 1) % pts.size()];
+			float       mx = 0.5f * (a.first + b.first);
+			float       my = 0.5f * (a.second + b.second);
+			const float dx = mx - cx;
+			const float dy = my - cy;
+			const float dlen = std::hypot(dx, dy);
+			if (dlen > 1e-4f) {
+				mx += (dx / dlen) * 0.005f;
+				my += (dy / dlen) * 0.005f;
+			}
+			pts.insert(pts.begin() + static_cast<std::ptrdiff_t>(bestIdx + 1), { mx, my });
+		}
+		if (pts.size() > 7) {
+			pts.resize(7);
+		}
+
+		a_tune.shape = PortalShape::kFreeform;
+		a_tune.freeformInit = true;
+		a_tune.topLeftCut = 0.0f;
+		a_tune.topRightCut = 0.0f;
+		a_tune.bottomLeftCut = 0.0f;
+		a_tune.bottomRightCut = 0.0f;
+		for (int i = 0; i < 7; ++i) {
+			a_tune.ptU[i] = std::clamp(pts[static_cast<std::size_t>(i)].first, -1.8f, 1.8f);
+			a_tune.ptV[i] = std::clamp(pts[static_cast<std::size_t>(i)].second, -1.8f, 1.8f);
+		}
+		return true;
 	}
 
 	::Render::Doorway::Door BuildDoorwayShape(const Mapping& a_mapping, RE::FormID a_source, RE::FormID a_key, bool a_shut, bool a_cameraInside)
@@ -2042,6 +2527,19 @@ namespace Portal::Doors
 			}
 			a_pts.emplace_back(u, v);
 		};
+
+		if (w.shape == PortalShape::kRectangle && !w.freeformInit && tlCut == 0.0f && trCut == 0.0f && blCut == 0.0f && brCut == 0.0f &&
+		    autoFitCaveShape && ::Render::Backend::ShapesDoorways()) {
+			if (auto* srcRef = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_source); srcRef && IsAutoCaveImpl(srcRef)) {
+				if (const auto cave = AutoCaveFrame(srcRef); cave && cave->hasAutoPoly && cave->autoVertexCount >= 3 && cave->halfWidth > 1.0f && cave->halfHeight > 1.0f) {
+					d.vertexCount = cave->autoVertexCount;
+					for (int i = 0; i < cave->autoVertexCount; ++i) {
+						d.polyU[i] = (cave->autoPolyU[i] / cave->halfWidth) * halfW;
+						d.polyV[i] = (cave->autoPolyV[i] / cave->halfHeight) * halfH;
+					}
+				}
+			}
+		}
 
 		if (w.shape == PortalShape::kArch) {
 			const float aTL = std::clamp(tlCut > 0.0f ? tlCut : 0.42f, 0.05f, 0.95f);

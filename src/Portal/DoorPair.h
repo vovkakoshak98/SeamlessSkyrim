@@ -166,9 +166,13 @@ namespace Portal::Doors
 	void                                  AddProtectedObject(RE::FormID a_door, RE::FormID a_ref);
 	void                                  RemoveProtectedObject(RE::FormID a_door, RE::FormID a_ref);
 	void                                  ClearProtectedObjects(RE::FormID a_door);
+	// Monotonic generation bumped whenever any portal's hidden/protected object list changes.
+	[[nodiscard]] std::uint64_t           ObjectListsGeneration();
 
 	// Open cave (AutoLoadDoor) global auto-fit settings.
 	[[nodiscard]] bool  IsAutoCave(RE::TESObjectREFR* a_door);
+	void                SetAutoFitCaveShape(bool a_enabled);
+	[[nodiscard]] bool  AutoFitCaveShape();
 	void                SetCaveInsetPercent(float a_percent);
 	[[nodiscard]] float CaveInsetPercent();
 	void                SetCaveWidthScale(float a_scale);
@@ -176,6 +180,11 @@ namespace Portal::Doors
 	void                SetCaveHeightScale(float a_scale);
 	[[nodiscard]] float CaveHeightScale();
 	void                InvalidateAutoCaves();
+	// True when a_source is currently rendered using an auto-scanned cave arch polygon.
+	[[nodiscard]] bool  IsUsingAutoCaveShape(RE::FormID a_source, RE::FormID a_key, int* a_outVertexCount = nullptr);
+	// Converts the auto-scanned cave arch (or current doorway polygon fallback) into 7 editable kFreeform points.
+	// Returns true if points were populated and a_tune was switched to PortalShape::kFreeform.
+	[[nodiscard]] bool  ConvertShapeToFreeform7(RE::FormID a_source, const ::Render::Doorway::Door& a_currentShape, WindowTune& a_tune);
 
 	// How far the pair's door leaves turn, fully open (the menu, stored with the correction): less
 	// where the wall beside the doorway is closer than a leaf is wide, or the leaf ends up in it.
